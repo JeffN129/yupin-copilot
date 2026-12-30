@@ -4,7 +4,7 @@ from .schemas import GeoRequest
 
 def analyze_geo_visibility(req: GeoRequest) -> Dict[str, Any]:
     """
-    对标 Agentic Share-of-Search (arXiv:2609.11190)：
+    对标 Agentic Share-of-Search (arXiv:2609.11190) 与 AgenticGEO (arXiv:2603.20213)：
     诊断商品文案在 AI 购物助手时代（DeepSeek/豆包/京言问购物推荐时）的语义覆盖度与 GEO 结构化补丁。
     """
     corpus = f"{req.product_name} {req.origin} {req.spec} {req.selling_points} {req.after_sales_policy}"

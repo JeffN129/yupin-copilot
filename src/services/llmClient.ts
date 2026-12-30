@@ -7,9 +7,13 @@ import {
   ScriptResult,
 } from '../types';
 import {
+  requestBackendLlmComplete,
+  requestBackendLlmTest,
+  requestReviewAnalyze,
+} from './backendClient';
+import {
   runDiagnosisMock,
   runListingMock,
-  runReviewAnalysisMock,
   runScriptMock,
 } from './mockEngine';
 
@@ -37,6 +41,20 @@ async function callOpenAiJson<T>(
   systemPrompt: string,
   userPrompt: string
 ): Promise<T> {
+  // 优先经由 FastAPI 服务端代理，规避浏览器 CORS 并保护服务端 .env 密钥
+  const proxyRes = await requestBackendLlmComplete<T>(systemPrompt, userPrompt, 0.4);
+  if (proxyRes.ok) {
+    return proxyRes.data;
+  }
+  if (!proxyRes.unavailable && !config.apiKey.trim()) {
+    throw new Error(proxyRes.error);
+  }
+
+  // 后端离线或未同步密钥时，仅在前端显式持有会话 Key 时才直连
+  if (!config.apiKey.trim()) {
+    throw new Error(proxyRes.error || '未配置 API Key');
+  }
+
   const cleanBase = config.baseUrl.replace(/\/+$/, '');
   const endpoint = cleanBase.endsWith('/chat/completions')
     ? cleanBase
@@ -83,8 +101,14 @@ async function callOpenAiJson<T>(
 }
 
 export async function testApiConnectivity(config: ApiConfig): Promise<{ ok: boolean; message: string }> {
+  // 优先走服务端代理测试（支持留空 Key 测试服务端 .env 密钥）
+  const backendResult = await requestBackendLlmTest(config);
+  if (backendResult !== null) {
+    return backendResult;
+  }
+
   if (!config.apiKey.trim() || !config.baseUrl.trim()) {
-    return { ok: false, message: '请填写完整的 API Base URL 和 API Key' };
+    return { ok: false, message: '后端未启动，请填写完整的 API Base URL 和 API Key' };
   }
   try {
     const cleanBase = config.baseUrl.replace(/\/+$/, '');
@@ -110,7 +134,7 @@ export async function testApiConnectivity(config: ApiConfig): Promise<{ ok: bool
   } catch (err) {
     return {
       ok: false,
-      message: `网络请求失败：${err instanceof Error ? err.message : '未知错误'}（浏览器直连部分接口可能受CORS限制，演练模式可零风险替代）`,
+      message: `网络请求失败：${err instanceof Error ? err.message : '未知错误'}（建议启动 FastAPI 后端走服务端代理）`,
     };
   }
 }
@@ -126,7 +150,7 @@ export async function executeDiagnosisAgent(
     '生成三档阶梯定价与利润测算表...',
   ];
 
-  if (config.mode === 'live' && config.apiKey.trim()) {
+  if (config.mode === 'live') {
     onStep(0);
     try {
       const prompt = `商品：${input.name}\n产地：${input.origin}\n类目：${input.category}\n规格：${input.spec}\n单件采购成本：${input.unitCost}元，物流成本：${input.shippingCost}元\n卖点：${input.sellingPoints}\n请严格只输出一个JSON对象，字段必须包含：coldStartScore(0-100数字), scoreBreakdown(数组4项，每项含label,score,comment), chunxiaoTips(字符串数组3条), pricingTiers(数组3项，含tierName,price,estimatedMarginPct,positioning,conversionTip), sellingMatrix(数组3项，含dimension,hook,evidence), riskWarnings(字符串数组2条)。`;
@@ -170,10 +194,10 @@ export async function executeListingAgent(
     '构建6屏FABE逻辑详情页文案与防差评模块...',
   ];
 
-  if (config.mode === 'live' && config.apiKey.trim()) {
+  if (config.mode === 'live') {
     onStep(0);
     try {
-      const prompt = `商品：${input.name}\n产地：${input.origin}\n规格：${input.spec}\n卖点：${input.sellingPoints}\n推广场景：${scene}\n目标人群：${audience}\n请严格只输出一个JSON对象，字段包含：seoTitles(数组3项，含angle,title,length), mainImageCorners(含topLeft,topRight,bottomLeft,bottomRight), fabeScreens(数组6项，含screen,headline,copy,visualSuggestion), searchTags(字符串数组)。`;
+      const prompt = `商品：${input.name}\n产地：${input.origin}\n规格：${input.spec}\n卖点：${input.sellingPoints}\n${input.adoptedTitle ? `已通过沙盒验证的优选标题：${input.adoptedTitle}\n` : ''}推广场景：${scene}\n目标人群：${audience}\n请严格只输出一个JSON对象，字段包含：seoTitles(数组3项，含angle,title,length), mainImageCorners(含topLeft,topRight,bottomLeft,bottomRight), fabeScreens(数组6项，含screen,headline,copy,visualSuggestion), searchTags(字符串数组)。`;
       onStep(1);
       const res = await callOpenAiJson<ListingResult>(
         config,
@@ -213,7 +237,7 @@ export async function executeScriptAgent(
     '生成京东直播间5分钟循环逼单手卡...',
   ];
 
-  if (config.mode === 'live' && config.apiKey.trim()) {
+  if (config.mode === 'live') {
     onStep(0);
     try {
       const prompt = `商品：${input.name}\n产地：${input.origin}\n规格：${input.spec}\n卖点：${input.sellingPoints}\n脚本形态：${scriptFormat}\n请严格只输出JSON：scriptType, durationLabel, bgmStyle, scenes(数组4项，含timeRange,phase,visual,voiceover,subtitleHook), livePitchCard(含openingHook,painPointStrike,closingUrgency)。`;
@@ -256,7 +280,7 @@ export async function executeReviewAgent(
     '生成高情商安抚话术与SOP整改清单...',
   ];
 
-  if (config.mode === 'live' && config.apiKey.trim()) {
+  if (config.mode === 'live') {
     onStep(0);
     try {
       const prompt = `商品：${productName}\n买家评论样本：\n${reviewsText}\n请严格只输出JSON：totalParsed(数字), overallSentimentScore(0-100数字), categories(数组，含category,count,percentage,severity["高"|"中"|"低"],rootCause), replyTemplates(数组，含issue,sampleQuote,replyText), supplyChainActions(字符串数组)。`;
@@ -272,17 +296,23 @@ export async function executeReviewAgent(
       }
       throw new Error('JSON 字段不完整');
     } catch (err) {
-      await simulateTrace(steps.slice(1), (i) => onStep(i + 1), 160);
+      const backendRes = await requestReviewAnalyze(productName, reviewsText);
+      await simulateTrace(steps.slice(1), (i) => onStep(i + 1), 120);
       return {
-        data: runReviewAnalysisMock(reviewsText, productName),
+        data: backendRes.data,
         meta: {
           usedLiveApi: false,
-          fallbackReason: `真实接口调用失败（${err instanceof Error ? err.message : '请求异常'}），已自动无缝切回离线演练引擎。`,
+          fallbackReason: `真实接口调用失败（${err instanceof Error ? err.message : '请求异常'}），已自动无缝切回${backendRes.source === 'backend' ? '后端加权领域引擎' : '离线演练引擎'}。`,
         },
       };
     }
   }
 
-  await simulateTrace(steps, onStep);
-  return { data: runReviewAnalysisMock(reviewsText, productName), meta: { usedLiveApi: false } };
+  onStep(0);
+  const backendRes = await requestReviewAnalyze(productName, reviewsText);
+  await simulateTrace(steps.slice(1), (i) => onStep(i + 1));
+  return {
+    data: backendRes.data,
+    meta: { usedLiveApi: false },
+  };
 }

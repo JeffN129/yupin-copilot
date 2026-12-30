@@ -3,13 +3,17 @@ import {
   GeoAnalyzeResponse,
   NavPage,
   ProductInput,
+  SandboxHistoryItem,
   SandboxRunResponse,
   SavedAsset,
 } from '../types';
 import {
+  fetchSandboxHistory,
   requestGeoAnalyze,
   requestSandboxRun,
 } from '../services/backendClient';
+import { copyTextSafe, downloadMarkdownFile } from '../utils/exportHelpers';
+import { getEffectiveRetailPrice } from '../utils/pricing';
 
 interface SandboxArenaAgentProps {
   product: ProductInput;
@@ -27,10 +31,7 @@ export const SandboxArenaAgent: React.FC<SandboxArenaAgentProps> = ({
   onNavigate,
 }) => {
   const defaultTitle = `${product.origin.split('·')[0]} ${product.name.split('（')[0]} ${product.spec}`;
-  const defaultPrice = Math.max(
-    19.9,
-    Math.round((product.unitCost + product.shippingCost) * 1.65) + 0.9
-  );
+  const defaultPrice = getEffectiveRetailPrice(product);
 
   const [showParams, setShowParams] = useState(false);
   const [title, setTitle] = useState(defaultTitle);
@@ -38,6 +39,7 @@ export const SandboxArenaAgent: React.FC<SandboxArenaAgentProps> = ({
   const [loading, setLoading] = useState(false);
   const [sandboxRes, setSandboxRes] = useState<SandboxRunResponse | null>(null);
   const [geoRes, setGeoRes] = useState<GeoAnalyzeResponse | null>(null);
+  const [history, setHistory] = useState<SandboxHistoryItem[]>([]);
   const [savedTip, setSavedTip] = useState(false);
   const [copiedMd, setCopiedMd] = useState(false);
 
@@ -57,14 +59,14 @@ export const SandboxArenaAgent: React.FC<SandboxArenaAgentProps> = ({
     setGeoRes(geo);
     setLoading(false);
     onRunCompleted();
+    fetchSandboxHistory().then((rows) => {
+      if (!cancelledRef?.cancelled) setHistory(rows.slice(0, 5));
+    });
   };
 
   useEffect(() => {
     const nextTitle = `${product.origin.split('·')[0]} ${product.name.split('（')[0]} ${product.spec}`;
-    const nextPrice = Math.max(
-      19.9,
-      Math.round((product.unitCost + product.shippingCost) * 1.65) + 0.9
-    );
+    const nextPrice = getEffectiveRetailPrice(product);
     setTitle(nextTitle);
     setRetailPrice(nextPrice);
     const state = { cancelled: false };
@@ -100,24 +102,31 @@ export const SandboxArenaAgent: React.FC<SandboxArenaAgentProps> = ({
     ].join('\n');
   };
 
-  const handleCopyMd = () => {
+  const handleCopyMd = async () => {
     const md = buildMarkdown();
     if (!md) return;
-    navigator.clipboard.writeText(md);
-    setCopiedMd(true);
-    setTimeout(() => setCopiedMd(false), 1500);
+    const ok = await copyTextSafe(md);
+    if (ok) {
+      setCopiedMd(true);
+      setTimeout(() => setCopiedMd(false), 1500);
+    }
   };
 
   const handleDownloadMd = () => {
     const md = buildMarkdown();
     if (!md) return;
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${product.name.split('（')[0]}-买家沙盒报告.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadMarkdownFile(`${product.name.split('（')[0]}-买家沙盒报告.md`, md);
+  };
+
+  const handleAdoptAndGoListing = () => {
+    if (!sandboxRes) return;
+    onUpdateProduct({
+      ...product,
+      adoptedTitle: sandboxRes.optimized_title,
+      sellingPoints: sandboxRes.optimized_selling_points,
+      recommendedPrice: retailPrice,
+    });
+    onNavigate('listing');
   };
 
   const handleSave = () => {
@@ -394,16 +403,91 @@ export const SandboxArenaAgent: React.FC<SandboxArenaAgentProps> = ({
             </div>
           )}
 
+          {/* 执行 Trace 与最近 SQLite 历史记录 */}
+          {sandboxRes.traces && sandboxRes.traces.length > 0 && (
+            <div style={{ marginTop: 22 }}>
+              <div className="section-bar">
+                <div className="section-title">后端执行链路 Trace（总耗时 {sandboxRes.total_latency_ms} ms）</div>
+                <span className="section-sub">来源：{sandboxRes.source === 'backend' ? 'FastAPI :8000' : '前端离线兜底'}</span>
+              </div>
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 220 }}>执行步骤</th>
+                    <th style={{ width: 92 }}>耗时</th>
+                    <th>执行明细</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sandboxRes.traces.map((tr) => (
+                    <tr key={tr.step}>
+                      <td className="mono" style={{ fontWeight: 600 }}>{tr.step}</td>
+                      <td className="mono" style={{ color: 'var(--green)' }}>{tr.duration_ms} ms</td>
+                      <td style={{ color: 'var(--text-secondary)' }}>{tr.detail}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {history.length > 0 && (
+            <div style={{ marginTop: 22 }}>
+              <div className="section-bar">
+                <div className="section-title">SQLite 最近试测持久化记录</div>
+                <span className="section-sub">展示最近 {history.length} 条</span>
+              </div>
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 56 }}>ID</th>
+                    <th>商品与售价</th>
+                    <th style={{ width: 150 }}>模拟下单意愿变化</th>
+                    <th style={{ width: 130 }}>模式 / 耗时</th>
+                    <th style={{ width: 150 }}>时间</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {history.map((item) => (
+                    <tr key={item.id}>
+                      <td className="mono" style={{ color: 'var(--text-muted)' }}>#{item.id}</td>
+                      <td>
+                        <div className="serif" style={{ fontWeight: 700 }}>{item.product_name.split('（')[0]}</div>
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                          ¥{item.retail_price.toFixed(1)} · {item.optimized_title.slice(0, 26)}…
+                        </div>
+                      </td>
+                      <td className="mono" style={{ color: 'var(--brand-red)', fontWeight: 600 }}>
+                        {item.r1_conv_rate}% → {item.r2_conv_rate}%
+                      </td>
+                      <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                        {item.execution_mode} · {item.total_latency_ms}ms
+                      </td>
+                      <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                        {item.created_at}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
           <div className="next-step-bar">
             <div>
               <div style={{ fontWeight: 600 }}>买家试测与信任条款已确认</div>
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                下一步进入「主图与详情」，整理 3 套可编辑商品标题与 6 屏详情排版表。
+                可将本轮修订标题、卖点与售价一键带入「主图与详情」，自动置顶展示。
               </div>
             </div>
-            <button type="button" className="btn btn-accent" onClick={() => onNavigate('listing')}>
-              前往主图与详情
-            </button>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" className="btn btn-secondary" onClick={() => onNavigate('listing')}>
+                直接前往详情页
+              </button>
+              <button type="button" className="btn btn-accent" onClick={handleAdoptAndGoListing}>
+                采纳修订标题与卖点 → 前往详情页
+              </button>
+            </div>
           </div>
         </>
       )}

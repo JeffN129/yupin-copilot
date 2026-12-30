@@ -1,23 +1,42 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ApiConfig } from '../types';
 import { testApiConnectivity } from '../services/llmClient';
 
 interface ApiSettingsModalProps {
   isOpen: boolean;
   config: ApiConfig;
+  hasServerKey?: boolean;
   onClose: () => void;
-  onSave: (next: ApiConfig) => void;
+  onSave: (next: ApiConfig) => void | Promise<void>;
 }
 
 export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
   isOpen,
   config,
+  hasServerKey = false,
   onClose,
   onSave,
 }) => {
   const [draft, setDraft] = useState<ApiConfig>(config);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setDraft({ ...config });
+      setTestResult(null);
+      setTesting(false);
+    }
+  }, [isOpen, config]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -61,12 +80,12 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
               </button>
             </div>
             <div className="form-hint">
-              路演现场建议使用「离线演练模式」保证零延迟；如切到实时 API 但调用失败，系统会自动回退本地引擎。
+              路演现场建议使用「离线演练模式」保证零延迟；如切到实时 API 但调用失败，系统会自动回退后端确定性引擎（不会清空后端 .env 密钥）。
             </div>
           </div>
 
           <div className="form-group">
-            <label className="form-label">快捷填入 OpenAI 兼容端点</label>
+            <label className="form-label">快捷填入 OpenAI 兼容端点（仅限 HTTPS）</label>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button
                 type="button"
@@ -118,15 +137,21 @@ export const ApiSettingsModal: React.FC<ApiSettingsModalProps> = ({
               />
             </div>
             <div className="form-group">
-              <label className="form-label">API Key（仅存本地浏览器）</label>
+              <label className="form-label">
+                API Key（仅存当前标签页 sessionStorage）
+              </label>
               <input
                 type="password"
                 className="input mono"
-                placeholder="sk-..."
+                placeholder={hasServerKey ? '服务端 .env 已配置，可留空' : 'sk-...'}
                 value={draft.apiKey}
                 onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
               />
             </div>
+          </div>
+
+          <div className="form-hint" style={{ marginTop: -4, marginBottom: 10 }}>
+            API Key 仅保存在当前标签页会话（sessionStorage），关闭标签页即销毁；若后端 `.env` 已配置密钥，可留空直接启用实时模式并经由 FastAPI 服务端代理请求。
           </div>
 
           {testResult && (

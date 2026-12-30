@@ -1,16 +1,27 @@
 import csv
 import json
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Dict, List
-from .config import DB_PATH, SEED_CSV_PATH
+from typing import Any, Dict, Iterator, List
+from . import config as cfg
 
 
-def get_connection() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH))
+@contextmanager
+def get_connection() -> Iterator[sqlite3.Connection]:
+    cfg.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(cfg.DB_PATH), timeout=5.0)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
@@ -55,16 +66,55 @@ def init_db() -> None:
             """
         )
         count = conn.execute("SELECT COUNT(*) FROM competitor_skus").fetchone()[0]
-        if count == 0 and SEED_CSV_PATH.exists():
-            load_csv_into_db(conn, str(SEED_CSV_PATH))
-        conn.commit()
+        if count == 0 and cfg.SEED_CSV_PATH.exists():
+            load_csv_into_db(conn, str(cfg.SEED_CSV_PATH))
 
 
 def load_csv_into_db(conn: sqlite3.Connection, csv_path: str) -> int:
+    required_cols = {
+        "sku_id",
+        "product_name",
+        "category",
+        "origin",
+        "spec",
+        "weight_jin",
+        "retail_price",
+        "channel_type",
+        "core_selling_points",
+        "top_negative_issue",
+        "data_source",
+    }
     inserted = 0
     with open(csv_path, "r", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
-        for row in reader:
+        fieldnames = set(reader.fieldnames or [])
+        missing = sorted(required_cols - fieldnames)
+        if missing:
+            raise ValueError(f"CSV 缺少必填列：{', '.join(missing)}")
+
+        for row_idx, row in enumerate(reader, start=2):
+            sku_id = (row.get("sku_id") or "").strip()
+            product_name = (row.get("product_name") or "").strip()
+            if not sku_id or not product_name:
+                raise ValueError(f"CSV 第 {row_idx} 行 sku_id 或 product_name 不能为空")
+
+            try:
+                weight_jin = float((row.get("weight_jin") or "").strip())
+                retail_price = float((row.get("retail_price") or "").strip())
+            except ValueError as exc:
+                raise ValueError(f"CSV 第 {row_idx} 行 weight_jin 或 retail_price 必须为数字") from exc
+
+            if weight_jin <= 0 or retail_price <= 0:
+                raise ValueError(f"CSV 第 {row_idx} 行 weight_jin 与 retail_price 必须大于 0")
+
+            raw_ppj = (row.get("price_per_jin") or "").strip()
+            try:
+                price_per_jin = float(raw_ppj) if raw_ppj else 0.0
+            except ValueError as exc:
+                raise ValueError(f"CSV 第 {row_idx} 行 price_per_jin 必须为数字") from exc
+            if price_per_jin <= 0:
+                price_per_jin = round(retail_price / weight_jin, 2)
+
             conn.execute(
                 """
                 INSERT INTO competitor_skus (
@@ -86,18 +136,18 @@ def load_csv_into_db(conn: sqlite3.Connection, csv_path: str) -> int:
                     data_source=excluded.data_source
                 """,
                 (
-                    row["sku_id"].strip(),
-                    row["product_name"].strip(),
-                    row["category"].strip(),
-                    row["origin"].strip(),
-                    row["spec"].strip(),
-                    float(row["weight_jin"]),
-                    float(row["retail_price"]),
-                    float(row["price_per_jin"]),
-                    row["channel_type"].strip(),
-                    row["core_selling_points"].strip(),
-                    row["top_negative_issue"].strip(),
-                    row["data_source"].strip(),
+                    sku_id,
+                    product_name,
+                    (row.get("category") or "").strip(),
+                    (row.get("origin") or "").strip(),
+                    (row.get("spec") or "").strip(),
+                    weight_jin,
+                    retail_price,
+                    price_per_jin,
+                    (row.get("channel_type") or "").strip(),
+                    (row.get("core_selling_points") or "").strip(),
+                    (row.get("top_negative_issue") or "").strip(),
+                    (row.get("data_source") or "").strip(),
                 ),
             )
             inserted += 1
@@ -138,11 +188,11 @@ def save_sandbox_run(record: Dict[str, Any]) -> int:
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             ),
         )
-        conn.commit()
         return int(cur.lastrowid or 0)
 
 
 def get_recent_sandbox_runs(limit: int = 10) -> List[Dict[str, Any]]:
+    safe_limit = max(1, min(50, int(limit)))
     with get_connection() as conn:
         rows = conn.execute(
             """
@@ -153,7 +203,7 @@ def get_recent_sandbox_runs(limit: int = 10) -> List[Dict[str, Any]]:
             ORDER BY id DESC
             LIMIT ?
             """,
-            (limit,),
+            (safe_limit,),
         ).fetchall()
         return [dict(r) for r in rows]
 

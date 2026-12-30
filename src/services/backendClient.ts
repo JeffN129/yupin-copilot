@@ -1,13 +1,16 @@
 import {
   ApiConfig,
   BackendHealth,
+  CatalogSku,
   GeoAnalyzeResponse,
   ProductInput,
   RagDiagnoseResponse,
+  ReviewAnalysisResult,
   SandboxHistoryItem,
   SandboxRunResponse,
 } from '../types';
-import { runDiagnosisMock } from './mockEngine';
+import { getPlatformFeeRate, getSpoilageRate } from '../utils/pricing';
+import { runDiagnosisMock, runReviewAnalysisMock } from './mockEngine';
 
 export async function fetchBackendHealth(): Promise<BackendHealth> {
   try {
@@ -20,6 +23,8 @@ export async function fetchBackendHealth(): Promise<BackendHealth> {
       sandbox_run_count: data.sandbox_run_count ?? 0,
       llm_mode: data.llm_mode ?? 'local_multi_agent',
       llm_model: data.llm_model ?? 'deepseek-chat',
+      has_server_key: Boolean(data.has_server_key),
+      runtime_mode: data.runtime_mode ?? 'auto',
     };
   } catch {
     return {
@@ -28,30 +33,97 @@ export async function fetchBackendHealth(): Promise<BackendHealth> {
       sandbox_run_count: 0,
       llm_mode: 'frontend_offline',
       llm_model: 'local',
+      has_server_key: false,
+      runtime_mode: 'demo',
     };
   }
 }
 
-export async function syncBackendLlmConfig(config: ApiConfig): Promise<void> {
+export async function syncBackendLlmConfig(
+  config: ApiConfig
+): Promise<{ ok: boolean; error?: string }> {
   try {
-    await fetch('/api/config/llm', {
+    const resp = await fetch('/api/config/llm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: config.mode,
+        base_url: config.baseUrl,
+        api_key: config.mode === 'live' ? config.apiKey : '',
+        model: config.model,
+        clear_key: false,
+      }),
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      return { ok: false, error: err.detail || `HTTP ${resp.status}` };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: '后端未启动' };
+  }
+}
+
+export async function requestBackendLlmTest(
+  config: ApiConfig
+): Promise<{ ok: boolean; message: string } | null> {
+  try {
+    const resp = await fetch('/api/llm/test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         base_url: config.baseUrl,
-        api_key: config.mode === 'live' ? config.apiKey : '',
+        api_key: config.apiKey,
         model: config.model,
-        clear_key: config.mode !== 'live',
       }),
     });
+    if (resp.status === 400) {
+      const err = await resp.json().catch(() => ({}));
+      return { ok: false, message: `端点校验未通过：${err.detail || '地址非法'}` };
+    }
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return { ok: Boolean(data.ok), message: String(data.message || '') };
   } catch {
-    // 后端未启动时忽略同步
+    return null;
+  }
+}
+
+export async function requestBackendLlmComplete<T>(
+  systemPrompt: string,
+  userPrompt: string,
+  temperature = 0.4
+): Promise<{ ok: true; data: T } | { ok: false; unavailable: boolean; error: string }> {
+  try {
+    const resp = await fetch('/api/llm/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        system_prompt: systemPrompt,
+        user_prompt: userPrompt,
+        temperature,
+      }),
+    });
+    if (resp.ok) {
+      const json = (await resp.json()) as { data: T };
+      return { ok: true, data: json.data };
+    }
+    const err = await resp.json().catch(() => ({}));
+    return {
+      ok: false,
+      unavailable: resp.status === 503 || resp.status === 404,
+      error: err.detail || `HTTP ${resp.status}`,
+    };
+  } catch {
+    return { ok: false, unavailable: true, error: '后端服务未连接' };
   }
 }
 
 export async function requestRagDiagnose(
   product: ProductInput
 ): Promise<RagDiagnoseResponse> {
+  const platformFeeRate = getPlatformFeeRate(product);
+  const spoilageRate = getSpoilageRate(product);
   try {
     const resp = await fetch('/api/rag/diagnose', {
       method: 'POST',
@@ -64,6 +136,8 @@ export async function requestRagDiagnose(
         unit_cost: product.unitCost,
         shipping_cost: product.shippingCost,
         selling_points: product.sellingPoints,
+        platform_fee_rate: platformFeeRate,
+        spoilage_rate: spoilageRate,
       }),
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -80,10 +154,47 @@ export async function requestRagDiagnose(
         max_price: Math.max(...prices),
         avg_price_per_jin: 0,
       },
-      common_negative_warnings: ['后端服务未连接，当前展示本地估算价格带。'],
+      common_negative_warnings: ['后端服务未连接，当前展示本地估算价格带（已含当前平台费率与损耗率）。'],
+      cost_params: {
+        platform_fee_rate: platformFeeRate,
+        spoilage_rate: spoilageRate,
+        gift_box_extra_cost: 4.5,
+      },
       rag_pricing_tiers: diag.pricingTiers,
       source: 'local_fallback',
     };
+  }
+}
+
+export async function fetchAllSkus(): Promise<CatalogSku[]> {
+  try {
+    const resp = await fetch('/api/skus');
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    return Array.isArray(data.skus) ? (data.skus as CatalogSku[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function requestReviewAnalyze(
+  productName: string,
+  reviewsText: string
+): Promise<{ data: ReviewAnalysisResult; source: 'backend' | 'local_fallback' }> {
+  try {
+    const resp = await fetch('/api/review/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        product_name: productName,
+        reviews_text: reviewsText,
+      }),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = (await resp.json()) as ReviewAnalysisResult;
+    return { data, source: 'backend' };
+  } catch {
+    return { data: runReviewAnalysisMock(reviewsText, productName), source: 'local_fallback' };
   }
 }
 
@@ -125,10 +236,10 @@ export async function requestSandboxRun(params: {
       },
       initial_title: params.title,
       optimized_title: `【${originShort}地标直发】正宗${cleanName} ${params.product.spec} 足斤净重 24小时坏损包赔`,
-      optimized_selling_points: `${params.product.sellingPoints}、足斤净重+5%防损耗、24小时坏损拍照即赔、大字版3步食用指南、可选山城礼盒装`,
+      optimized_selling_points: `${params.product.sellingPoints}、足斤净重+5%防损耗、24小时坏损拍照即赔、新手大字版3步食用指南卡、可选山城礼盒装`,
       mutation_notes: [
         '当前为前端离线兜底结果（启动 FastAPI 后端可实时写入 SQLite 与并发调用大模型）。',
-        '标题前置产区地标与净重规格，并补齐“坏损包赔 + 食用指南 + 礼盒选项”。',
+        '标题前置产区地标与净重规格，并补齐“坏损包赔 + 新手食用指南 + 礼盒选项”。',
       ],
       round1: {
         click_rate_pct: 60.0,

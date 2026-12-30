@@ -5,7 +5,7 @@ import time
 from typing import Any, Dict, List, Optional
 import httpx
 
-from .config import runtime_llm_config
+from .config import runtime_llm_config, validate_llm_base_url
 from .database import save_sandbox_run
 from .rag_engine import retrieve_comparable_skus
 from .schemas import SandboxRequest
@@ -54,22 +54,26 @@ BUYER_PERSONAS = [
 ]
 
 
+def _build_chat_endpoint(base_url: str) -> str:
+    safe_base = validate_llm_base_url(base_url)
+    return (
+        safe_base
+        if safe_base.endswith("/chat/completions")
+        else f"{safe_base}/chat/completions"
+    )
+
+
 async def _call_persona_llm(
+    client: httpx.AsyncClient,
+    endpoint: str,
+    api_key: str,
+    model: str,
     persona: Dict[str, Any],
     title: str,
     retail_price: float,
     selling_points: str,
     median_price: float,
 ) -> Optional[Dict[str, Any]]:
-    if not runtime_llm_config.is_live_enabled:
-        return None
-
-    clean_base = runtime_llm_config.base_url.rstrip("/")
-    endpoint = (
-        clean_base
-        if clean_base.endswith("/chat/completions")
-        else f"{clean_base}/chat/completions"
-    )
     prompt = (
         f"请扮演电商消费者角色：{persona['name']}（偏好：{persona['tag']}）。\n"
         f"当前看到一个京东重庆农特产商品：\n"
@@ -80,42 +84,41 @@ async def _call_persona_llm(
         "willingness_to_pay(float), score(0-100 int), objection(string<=28字), quote(string<=40字)。"
     )
     try:
-        async with httpx.AsyncClient(timeout=22.0) as client:
-            resp = await client.post(
-                endpoint,
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {runtime_llm_config.api_key}",
-                },
-                json={
-                    "model": runtime_llm_config.model,
-                    "temperature": 0.35,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "你是电商沙盒仿真消费者Agent，只输出合法JSON，不要Markdown标记。",
-                        },
-                        {"role": "user", "content": prompt},
-                    ],
-                },
-            )
-            resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
-            m = re.search(r"\{[\s\S]*\}", content)
-            if not m:
-                return None
-            parsed = json.loads(m.group(0))
-            return {
-                "persona_id": persona["id"],
-                "persona_name": persona["name"],
-                "persona_tag": persona["tag"],
-                "will_click": bool(parsed.get("will_click", False)),
-                "will_buy": bool(parsed.get("will_buy", False)),
-                "willingness_to_pay": round(float(parsed.get("willingness_to_pay", retail_price)), 1),
-                "score": int(max(10, min(98, int(parsed.get("score", 65))))),
-                "objection": str(parsed.get("objection", "信息透明度待提升"))[:40],
-                "quote": str(parsed.get("quote", ""))[:80],
-            }
+        resp = await client.post(
+            endpoint,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            json={
+                "model": model,
+                "temperature": 0.35,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "你是电商沙盒仿真消费者Agent，只输出合法JSON，不要Markdown标记。",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+            },
+        )
+        resp.raise_for_status()
+        content = resp.json()["choices"][0]["message"]["content"]
+        m = re.search(r"\{[\s\S]*\}", content)
+        if not m:
+            return None
+        parsed = json.loads(m.group(0))
+        return {
+            "persona_id": persona["id"],
+            "persona_name": persona["name"],
+            "persona_tag": persona["tag"],
+            "will_click": bool(parsed.get("will_click", False)),
+            "will_buy": bool(parsed.get("will_buy", False)),
+            "willingness_to_pay": round(float(parsed.get("willingness_to_pay", retail_price)), 1),
+            "score": int(max(10, min(98, int(parsed.get("score", 65))))),
+            "objection": str(parsed.get("objection", "信息透明度待提升"))[:40],
+            "quote": str(parsed.get("quote", ""))[:80],
+        }
     except Exception:
         return None
 
@@ -158,7 +161,7 @@ def _evaluate_persona_deterministic(
         quote = (
             f"标价¥{retail_price:.1f}能接受，但要是没写清净重和坏损包赔，怕收到货缩水。"
             if not will_buy
-            else f"写明了规格和坏损兜底，折算单斤比超市划算，愿意试一单！"
+            else "写明了规格和坏损兜底，折算单斤比超市划算，愿意试一单！"
         )
     elif persona["id"] == "foodie":
         objection = (
@@ -217,14 +220,47 @@ async def _evaluate_all_personas(
     median_price: float,
     round_num: int,
 ) -> tuple[List[Dict[str, Any]], str]:
-    if runtime_llm_config.is_live_enabled:
-        tasks = [
-            _call_persona_llm(p, title, retail_price, selling_points, median_price)
-            for p in BUYER_PERSONAS
-        ]
-        llm_results = await asyncio.gather(*tasks)
-        if all(r is not None for r in llm_results):
-            return [r for r in llm_results if r is not None], "live_llm"
+    base_url, api_key, model = runtime_llm_config.get_active_credentials()
+    if api_key and base_url:
+        try:
+            endpoint = _build_chat_endpoint(base_url)
+            async with httpx.AsyncClient(timeout=22.0, follow_redirects=False) as client:
+                tasks = [
+                    _call_persona_llm(
+                        client,
+                        endpoint,
+                        api_key,
+                        model,
+                        p,
+                        title,
+                        retail_price,
+                        selling_points,
+                        median_price,
+                    )
+                    for p in BUYER_PERSONAS
+                ]
+                llm_results = await asyncio.gather(*tasks)
+
+            merged: List[Dict[str, Any]] = []
+            live_hits = 0
+            for persona, llm_res in zip(BUYER_PERSONAS, llm_results):
+                if llm_res is not None:
+                    merged.append(llm_res)
+                    live_hits += 1
+                else:
+                    merged.append(
+                        _evaluate_persona_deterministic(
+                            persona, title, retail_price, selling_points, median_price, round_num
+                        )
+                    )
+
+            if live_hits == len(BUYER_PERSONAS):
+                return merged, "live_llm"
+            if live_hits > 0:
+                return merged, "hybrid_llm"
+            return merged, "local_multi_agent"
+        except Exception:
+            pass
 
     await asyncio.sleep(0.05)
     fallback_results = [
@@ -266,15 +302,10 @@ async def _optimize_listing(
     clean_name = req.product_name.split("（")[0].strip()
     spec_text = req.spec or "精品装"
 
-    # 若真实大模型已配置，尝试由 Optimizer LLM 改写
-    if runtime_llm_config.is_live_enabled:
+    base_url, api_key, model = runtime_llm_config.get_active_credentials()
+    if api_key and base_url:
         try:
-            clean_base = runtime_llm_config.base_url.rstrip("/")
-            endpoint = (
-                clean_base
-                if clean_base.endswith("/chat/completions")
-                else f"{clean_base}/chat/completions"
-            )
+            endpoint = _build_chat_endpoint(base_url)
             prompt = (
                 f"原商品标题：{req.title}\n原卖点：{req.selling_points}\n售价：{req.retail_price}元\n"
                 f"可比竞品中位价：{rag_context['price_band']['median_price']}元\n"
@@ -283,15 +314,15 @@ async def _optimize_listing(
                 "optimized_selling_points(顿号分隔，补足净重/产区/吃法指南/礼盒/破损包赔/开票等缺失信任要素), "
                 "mutation_notes(字符串数组3条，说明改了什么)。"
             )
-            async with httpx.AsyncClient(timeout=22.0) as client:
+            async with httpx.AsyncClient(timeout=22.0, follow_redirects=False) as client:
                 resp = await client.post(
                     endpoint,
                     headers={
                         "Content-Type": "application/json",
-                        "Authorization": f"Bearer {runtime_llm_config.api_key}",
+                        "Authorization": f"Bearer {api_key}",
                     },
                     json={
-                        "model": runtime_llm_config.model,
+                        "model": model,
                         "temperature": 0.3,
                         "messages": [
                             {"role": "system", "content": "只输出合法JSON。"},
@@ -309,28 +340,54 @@ async def _optimize_listing(
         except Exception:
             pass
 
-    optimized_title = (
-        f"【{origin_short}地标直发】正宗{clean_name} {spec_text} "
-        f"足斤净重现发 可选礼盒装 24小时坏损包赔"
-    )[:48]
+    existing_corpus = f"{req.title} {req.selling_points}"
+    spec_short = (spec_text.split("（")[0] or spec_text).strip()
 
-    patch_clauses = [
-        f"{origin_short}核心产区地理标志溯源",
-        "出库足斤净重实测+5%冗余防损耗",
-        "加厚防震防漏包装·签收24小时破损拍照即赔",
-        "随箱附赠大字版3步食用/避坑指南卡",
-        "可选山城手绘礼盒装·支持企业团购开票",
+    # 避免对已优化标题二次压测时重复拼接，并防止在 48 字边界处截断承诺词
+    if req.title.startswith("【") and ("包赔" in req.title or "赔" in req.title) and "礼盒" in req.title:
+        optimized_title = req.title[:48]
+    else:
+        optimized_title = (
+            f"【{origin_short}地标直发】正宗{clean_name} {spec_short} "
+            f"足斤净重 礼盒可选 24h坏损包赔"
+        )
+        if len(optimized_title) > 48:
+            optimized_title = (
+                f"【{origin_short}直发】{clean_name} {spec_short[:10]} "
+                f"净重 礼盒 坏损包赔"
+            )[:48]
+
+    candidate_patches = [
+        ("地理标志溯源", f"{origin_short}核心产区地理标志溯源"),
+        ("净重", "出库足斤净重实测+5%冗余防损耗"),
+        ("拍照即赔", "加厚防震防漏包装·签收24小时破损拍照即赔"),
+        ("食用指南", "随箱附赠新手大字版3步食用指南卡"),
+        ("开票", "可选山城手绘礼盒装·支持企业团购开票"),
     ]
-    optimized_selling_points = f"{req.selling_points}、{'、'.join(patch_clauses)}"
+    new_clauses = [
+        clause
+        for key_token, clause in candidate_patches
+        if key_token not in existing_corpus
+    ]
+
+    if new_clauses:
+        base_points = req.selling_points.strip().rstrip("、，,")
+        optimized_selling_points = f"{base_points}、{'、'.join(new_clauses)}" if base_points else "、".join(new_clauses)
+        mutation_notes = [
+            "标题前置产区地理标志与净重规格，命中价格敏感型与老饕型消费者核心词根。",
+            f"按缺口去重补入 {len(new_clauses)} 项信任要素：{'；'.join(new_clauses[:3])}。",
+            "同时覆盖异地送礼破损顾虑、外地新手食用指南及 B 端团购开票场景。",
+        ]
+    else:
+        optimized_selling_points = req.selling_points.strip()
+        mutation_notes = [
+            "当前标题与卖点已完整覆盖产区溯源、净重、坏损包赔、新手食用指南与企业开票五大核心信任要素，未重复拼接补丁。",
+        ]
 
     return {
         "optimized_title": optimized_title,
         "optimized_selling_points": optimized_selling_points,
-        "mutation_notes": [
-            "标题前置产区地理标志与净重规格，命中价格敏感型与老饕型消费者核心词根。",
-            "注入“加厚防震+24小时坏损包赔+可选礼盒”，消除异地送礼客群破损与体面顾虑。",
-            "补充“3步食用指南卡+企业团购开票”，同时拉高外地新手与 B 端采购转化意愿。",
-        ],
+        "mutation_notes": mutation_notes,
     }
 
 
@@ -362,7 +419,7 @@ async def run_sandbox_evolution(req: SandboxRequest) -> Dict[str, Any]:
         {
             "step": "2. Round 1 五角色并发买家压测",
             "duration_ms": int((time.perf_counter() - t1) * 1000),
-            "detail": f"执行模式={r1_mode}，模拟转化率 {r1_summary['conversion_rate_pct']}%，均分 {r1_summary['avg_score']}",
+            "detail": f"执行模式={r1_mode}，模拟意愿转化 {r1_summary['conversion_rate_pct']}%，均分 {r1_summary['avg_score']}",
         }
     )
 
@@ -391,12 +448,17 @@ async def run_sandbox_evolution(req: SandboxRequest) -> Dict[str, Any]:
         {
             "step": "4. Round 2 复测验证进化增益",
             "duration_ms": int((time.perf_counter() - t3) * 1000),
-            "detail": f"执行模式={r2_mode}，模拟转化率 {r1_summary['conversion_rate_pct']}% → {r2_summary['conversion_rate_pct']}%",
+            "detail": f"执行模式={r2_mode}，模拟意愿转化 {r1_summary['conversion_rate_pct']}% → {r2_summary['conversion_rate_pct']}%",
         }
     )
 
     total_ms = int((time.perf_counter() - start_all) * 1000)
-    final_mode = "live_llm" if (r1_mode == "live_llm" and r2_mode == "live_llm") else "local_multi_agent"
+    if r1_mode == "live_llm" and r2_mode == "live_llm":
+        final_mode = "live_llm"
+    elif r1_mode != "local_multi_agent" or r2_mode != "local_multi_agent":
+        final_mode = "hybrid_llm"
+    else:
+        final_mode = "local_multi_agent"
 
     payload = {
         "execution_mode": final_mode,

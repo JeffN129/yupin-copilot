@@ -6,6 +6,12 @@ import {
   ReviewCategoryStat,
   ScriptResult,
 } from '../types';
+import {
+  calcNetMarginPct,
+  DEFAULT_GIFT_PKG_COST,
+  getPlatformFeeRate,
+  getSpoilageRate,
+} from '../utils/pricing';
 
 function clamp(n: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, n));
@@ -28,16 +34,18 @@ function extractKeywords(text: string): string[] {
 
 export function runDiagnosisMock(input: ProductInput): DiagnosisResult {
   const totalHardCost = Math.max(1, input.unitCost + input.shippingCost);
-  const platformFeeRate = 0.08; // 京东扣点+支付手续费+退换损耗预估
+  const platformFeeRate = getPlatformFeeRate(input);
+  const spoilageRate = getSpoilageRate(input);
+  const effectiveRate = Math.min(0.8, platformFeeRate + spoilageRate);
 
-  const entryPrice = roundToNine(totalHardCost / (1 - platformFeeRate - 0.14));
-  const corePrice = roundToNine(totalHardCost / (1 - platformFeeRate - 0.30));
-  const giftPrice = roundToNine((totalHardCost + 4.5) / (1 - platformFeeRate - 0.38));
+  const entryPrice = roundToNine(totalHardCost / Math.max(0.2, 1 - effectiveRate - 0.14));
+  const corePrice = roundToNine(totalHardCost / Math.max(0.2, 1 - effectiveRate - 0.30));
+  const giftPrice = roundToNine(
+    (totalHardCost + DEFAULT_GIFT_PKG_COST) / Math.max(0.2, 1 - effectiveRate - 0.38)
+  );
 
-  const calcMargin = (price: number, extraPkg = 0) => {
-    const net = price * (1 - platformFeeRate) - (totalHardCost + extraPkg);
-    return Number(((net / price) * 100).toFixed(1));
-  };
+  const calcMargin = (price: number, extraPkg = 0) =>
+    calcNetMarginPct(price, totalHardCost, platformFeeRate, spoilageRate, extraPkg);
 
   const keywords = extractKeywords(input.sellingPoints);
   const originShort = input.origin.split('·')[0] || '重庆产地';
@@ -93,22 +101,25 @@ export function runDiagnosisMock(input: ProductInput): DiagnosisResult {
       {
         tierName: '引流尝鲜装（冲量破冰）',
         price: entryPrice,
-        estimatedMarginPct: calcMargin(entryPrice),
+        estimatedMarginPct: calcMargin(entryPrice, 0),
+        extraPkgCost: 0,
         positioning: '低决策门槛，专攻京东搜索冷启动与新客首单转化',
         conversionTip: '配合“关注店铺领3元券 + 晒图返2元京豆”快速累积前30条评价。',
       },
       {
         tierName: '主力利润装（常规爆款）',
         price: corePrice,
-        estimatedMarginPct: calcMargin(corePrice),
+        estimatedMarginPct: calcMargin(corePrice, 0),
+        extraPkgCost: 0,
         positioning: `围绕「${input.spec}」打造核心单品，兼顾京东快车投放利润空间`,
         conversionTip: '主图突出“买2件减5元”两件装连带，拉升客单价并摊薄单件快递费。',
       },
       {
         tierName: '礼盒尊享装（高溢价）',
         price: giftPrice,
-        estimatedMarginPct: calcMargin(giftPrice, 4.5),
-        positioning: '加配重庆山城手绘礼盒+食用指南卡（增加成本¥4.5），切入伴手礼/年货场景',
+        estimatedMarginPct: calcMargin(giftPrice, DEFAULT_GIFT_PKG_COST),
+        extraPkgCost: DEFAULT_GIFT_PKG_COST,
+        positioning: `加配重庆山城手绘礼盒+食用指南卡（增加成本¥${DEFAULT_GIFT_PKG_COST.toFixed(1)}），切入伴手礼/年货场景`,
         conversionTip: '适配企业团购、高校师生伴手礼及异地思乡礼赠人群，毛利提升8%+。',
       },
     ],
@@ -149,14 +160,18 @@ export function runListingMock(
   const kw3 = keywords[2] || '产地直发';
 
   const titles = [
-    `${originShort}特产 ${cleanName} ${input.spec} ${kw1} ${kw2} 顺丰/产地直发`,
+    input.adoptedTitle?.trim()
+      ? input.adoptedTitle.trim()
+      : `${originShort}特产 ${cleanName} ${input.spec} ${kw1} ${kw2} 顺丰/产地直发`,
     `【${scene}】正宗${cleanName} ${input.spec} ${kw3} ${audience}优选重庆伴手礼`,
     `渝味地标 ${cleanName} ${kw1} ${kw2} 家用囤货礼盒装 ${input.spec}`,
   ].map((t, idx) => {
     const normalized = t.replace(/\s+/g, ' ').trim();
     const angle =
       idx === 0
-        ? '搜索权重型（高精准词覆盖）'
+        ? input.adoptedTitle?.trim()
+          ? '沙盒验证优选型（已采纳修订标题）'
+          : '搜索权重型（高精准词覆盖）'
         : idx === 1
         ? '场景人群型（高点击率主图配合）'
         : '心智品牌型（地标好物溢价）';
@@ -287,11 +302,22 @@ export function runReviewAnalysisMock(
   const lines = reviewsText
     .split(/\n+/)
     .map((l) => l.trim())
-    .filter((l) => l.length > 0);
+    .filter((l) => l.length > 0)
+    .slice(0, 200);
+
+  if (lines.length === 0) {
+    return {
+      totalParsed: 0,
+      overallSentimentScore: 75,
+      categories: [],
+      replyTemplates: [],
+      supplyChainActions: [],
+    };
+  }
 
   const rules: {
     category: string;
-    keywords: string[];
+    keywords: [string, number][];
     severity: '高' | '中' | '低';
     rootCause: string;
     action: string;
@@ -299,80 +325,119 @@ export function runReviewAnalysisMock(
   }[] = [
     {
       category: '物流破损与包装渗漏',
-      keywords: ['破', '压扁', '碎', '漏', '漏油', '漏气', '泡沫', '物流', '发软', '快递'],
+      keywords: [
+        ['压扁', 2.0], ['挤破', 2.0], ['碎成渣', 2.0], ['碎了', 1.8], ['漏油', 2.2],
+        ['漏气', 2.2], ['漏液', 2.1], ['渗油', 2.2], ['鼓包', 2.0], ['发软', 1.8],
+        ['网套', 1.5], ['防震', 1.6], ['封口', 1.6], ['出水', 1.8], ['受潮', 1.9],
+        ['濡湿', 2.0], ['破', 1.0], ['漏', 1.0], ['碎', 1.0], ['快递', 0.8],
+      ],
       severity: '高',
       rootCause: '出川长途物流暴力分拣，原有纸箱抗压与内衬缓冲/热封口气密性不足。',
-      action: '升级5层加厚BC瓦楞箱+定制珍珠棉内托，出库前增加10秒封口气密性抽检；箱内放“破损拍照秒赔卡”。',
+      action: '升级5层加厚BC瓦楞箱+定制珍珠棉/EPE网套内托，出库前增加10秒封口气密性抽检；箱内放“24小时破损拍照秒赔卡”。',
       reply:
         '非常抱歉让您收货体验受损！长途运输磕碰是我们必须承担的责任，请您拍一张破损/漏液照片发给在线客服，我们承诺24小时内为您按比例极速退款或免费补发新件！',
     },
     {
       category: '规格克重与品相预期差',
-      keywords: ['小', '少', '不够', '克重', '肥', '外观', '丑', '风疤', '霉', '烟灰', '黑'],
+      keywords: [
+        ['风疤', 2.4], ['黑斑', 2.2], ['发霉', 2.2], ['黑乎乎', 2.2], ['烟灰', 2.0],
+        ['肥肉', 2.2], ['肥膘', 2.2], ['瘦肉', 1.8], ['连箱称', 2.0], ['缩水', 2.0],
+        ['克重', 1.8], ['品相', 1.8], ['份量', 1.6], ['分量', 1.6], ['净重', 1.8],
+        ['偏小', 1.8], ['小', 0.8], ['少', 0.8], ['不够', 1.2], ['黑', 0.9],
+      ],
       severity: '中',
-      rootCause: '农特产天然存在非标个体差异，详情页未提前做品相科普与大小果分级说明。',
-      action: '详情页首屏增加“天然果疤/烟熏表面科普图”，并严格执行电子秤净重+5%防损耗冗余发货。',
+      rootCause: '农特产天然存在非标个体差异，详情页未提前做品相科普（如天然果疤/柏枝烟灰）与大小果分级说明。',
+      action: '详情页首屏增加“天然果疤/熏制烟灰科普图”，严格执行电子秤净重+5%防损耗冗余发货，并按果径/肥瘦比例分SKU上架。',
       reply:
-        '感谢您的真实反馈！农特产纯天然产出难免存在少量外观差异，但我们绝不允许短斤少两。若您觉得实际规格与预期不符，欢迎随时联系客服为您补差价或安排售后处理！',
+        '感谢您的真实反馈！农特产纯天然产出难免存在少量外观差异，但我们绝不允许短斤少两。若您觉得实际规格或外观与预期不符，欢迎随时联系客服为您补差价或安排售后处理！',
     },
     {
       category: '风味辣度与食用引导缺失',
-      keywords: ['太辣', '咸', '淡', '不会做', '说明', '字太小', '配方', '蘸料', '难撕'],
+      keywords: [
+        ['太辣', 2.2], ['辣度', 2.2], ['太咸', 2.2], ['偏咸', 2.0], ['焯水', 2.2],
+        ['难撕', 2.4], ['撕不开', 2.2], ['剪刀', 2.0], ['蘸料', 1.8], ['油碟配方', 2.4],
+        ['说明书', 2.0], ['字太小', 2.0], ['字小', 1.8], ['吃法', 1.8], ['不会做', 1.9],
+        ['放多了', 1.8], ['辣', 1.0], ['咸', 1.0], ['淡', 0.9],
+      ],
       severity: '中',
-      rootCause: '外地消费者不熟悉重庆重口菜品/腊味前置处理流程，易拉撕口细节体验不佳。',
-      action: '包装内附大字版《3步上手食用卡》（含焯水/辣度减半技巧），调料包升级激光易撕口。',
+      rootCause: '外地消费者不熟悉重庆重口菜品/腊味焯水前置处理流程，调料包易撕口细节体验不佳。',
+      action: '包装内附大字版《3步上手食用卡》（含焯水去咸/减辣技巧与油碟配方），调料包升级激光易撕口并显眼标注辣度等级。',
       reply:
-        '感谢宝贵建议！重庆风味偏浓郁麻辣，为了照顾全国吃货口味，我们已火速加印大字版食用指南卡（含调淡/减辣窍门）并优化包装易撕口，下次下单一定让您轻松做出大师味！',
+        '感谢宝贵建议！重庆风味偏浓郁麻辣，为了照顾全国吃货口味，我们已加印大字版食用指南卡（含调淡/减辣窍门）并优化包装易撕口，下次下单一定让您轻松做出地道味！',
     },
     {
       category: '客服响应与礼品包装场景',
-      keywords: ['客服', '半天', '送人', '礼盒', '体面', '朴素'],
+      keywords: [
+        ['机器人', 2.2], ['敷衍', 2.0], ['半天才回', 2.2], ['回复慢', 2.2], ['塑料袋', 2.0],
+        ['朴素', 2.0], ['拿不出手', 2.2], ['送人', 2.0], ['礼袋', 2.0], ['礼盒', 1.8],
+        ['伴手礼', 2.0], ['开票', 1.8], ['客服', 1.5], ['售后', 1.3], ['体面', 1.6],
+      ],
       severity: '低',
-      rootCause: '一人/小店兼顾打包与客服导致高峰期响应慢，日常简装未区隔礼赠需求。',
-      action: '配置京东京麦自动应答话术库缩短首响至30秒内；上线“加6元升级山城礼盒装”SKU选项。',
+      rootCause: '中小商家高峰期兼顾打包与客服导致首响偏慢，日常简装未区隔礼赠与企业开票场景。',
+      action: '配置京东京麦自动应答话术库缩短首响至30秒内；上线“加6元升级山城手绘礼盒+手提袋”SKU并明示企业团购开票入口。',
       reply:
-        '让您久等实在抱歉！我们已优化客服排班与快捷响应模板，同时也新上架了精致山城伴手礼盒装选项，后续无论是自吃还是送礼都能安排妥妥的！',
+        '让您久等实在抱歉！我们已优化客服排班与快捷响应模板，同时也新上架了精致山城伴手礼盒装与手提袋选项（支持企业开票），后续无论是自吃还是送礼都能安排妥妥的！',
     },
   ];
 
-  const matchedCounts = rules.map((rule) => {
-    const hits = lines.filter((line) =>
-      rule.keywords.some((kw) => line.includes(kw))
-    );
-    return {
-      rule,
-      count: hits.length,
-      sampleQuote: hits[0] || `${productName}买家反馈：存在${rule.category}相关体验问题。`,
-    };
-  });
+  // 每条评论仅归入加权得分最高的唯一主类别，避免重复计数
+  const buckets = rules.map((rule) => ({
+    rule,
+    items: [] as string[],
+  }));
 
-  let totalHits = matchedCounts.reduce((sum, item) => sum + item.count, 0);
-  if (totalHits === 0) {
-    matchedCounts[0].count = Math.max(1, lines.length);
-    totalHits = matchedCounts[0].count;
+  for (const line of lines) {
+    let bestIdx = 1;
+    let bestScore = -1;
+    rules.forEach((rule, idx) => {
+      const score = rule.keywords.reduce(
+        (sum, [kw, w]) => (line.includes(kw) ? sum + w : sum),
+        0
+      );
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = idx;
+      }
+    });
+    if (bestScore <= 0) {
+      if (/[盒送客回票]/.test(line)) bestIdx = 3;
+      else if (/[辣咸淡煮撕吃味]/.test(line)) bestIdx = 2;
+      else if (/[箱压漏碎软]/.test(line)) bestIdx = 0;
+      else bestIdx = 1;
+    }
+    buckets[bestIdx].items.push(line);
   }
 
-  const activeItems = matchedCounts
-    .filter((m) => m.count > 0)
-    .sort((a, b) => b.count - a.count);
+  const totalParsed = lines.length;
+  const activeItems = buckets
+    .filter((b) => b.items.length > 0)
+    .sort((a, b) => b.items.length - a.items.length);
 
-  const categories: ReviewCategoryStat[] = activeItems.map((item) => ({
+  const rawPcts = activeItems.map((item) =>
+    Math.round((item.items.length / totalParsed) * 100)
+  );
+  const pctDiff = 100 - rawPcts.reduce((s, v) => s + v, 0);
+  if (rawPcts.length > 0) {
+    rawPcts[rawPcts.length - 1] = Math.max(0, rawPcts[rawPcts.length - 1] + pctDiff);
+  }
+
+  const categories: ReviewCategoryStat[] = activeItems.map((item, i) => ({
     category: item.rule.category,
-    count: item.count,
-    percentage: Math.round((item.count / totalHits) * 100),
+    count: item.items.length,
+    percentage: rawPcts[i],
     severity: item.rule.severity,
     rootCause: item.rule.rootCause,
   }));
 
-  const sentimentScore = clamp(82 - activeItems.length * 6 - Math.min(18, lines.length * 2), 48, 88);
+  const sentimentScore = clamp(84 - activeItems.length * 5 - Math.min(20, totalParsed * 2), 42, 88);
 
   return {
-    totalParsed: Math.max(1, lines.length),
+    totalParsed,
     overallSentimentScore: sentimentScore,
     categories,
     replyTemplates: activeItems.map((item) => ({
       issue: item.rule.category,
-      sampleQuote: item.sampleQuote,
+      sampleQuote: item.items[0] || `${productName}买家反馈：存在${item.rule.category}相关体验问题。`,
       replyText: item.rule.reply,
     })),
     supplyChainActions: activeItems.map((item) => item.rule.action),

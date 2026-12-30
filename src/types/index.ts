@@ -23,18 +23,23 @@ export interface ProductInput {
   category: string;
   spec: string;
   rawImage: string;
-  studioImage: string;
   unitCost: number;
   shippingCost: number;
   sellingPoints: string;
   sampleReviews: string;
   targetChannel: string;
+  platformFeeRate?: number;
+  spoilageRate?: number;
+  recommendedPrice?: number;
+  adoptedTitle?: string;
+  isCustom?: boolean;
 }
 
 export interface PricingTier {
   tierName: string;
   price: number;
   estimatedMarginPct: number;
+  extraPkgCost?: number;
   positioning: string;
   conversionTip: string;
 }
@@ -56,7 +61,7 @@ export interface DiagnosisResult {
   riskWarnings: string[];
 }
 
-export interface ComparableSku {
+export interface CatalogSku {
   sku_id: string;
   product_name: string;
   category: string;
@@ -69,6 +74,9 @@ export interface ComparableSku {
   core_selling_points: string;
   top_negative_issue: string;
   data_source: string;
+}
+
+export interface ComparableSku extends CatalogSku {
   similarity_score: number;
 }
 
@@ -81,6 +89,11 @@ export interface RagDiagnoseResponse {
     avg_price_per_jin: number;
   };
   common_negative_warnings: string[];
+  cost_params?: {
+    platform_fee_rate: number;
+    spoilage_rate: number;
+    gift_box_extra_cost: number;
+  };
   rag_pricing_tiers: PricingTier[];
   source: 'backend' | 'local_fallback';
 }
@@ -180,6 +193,8 @@ export interface BackendHealth {
   sandbox_run_count: number;
   llm_mode: string;
   llm_model: string;
+  has_server_key?: boolean;
+  runtime_mode?: string;
 }
 
 export interface ListingResult {

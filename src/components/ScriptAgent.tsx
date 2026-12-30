@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ApiConfig, NavPage, ProductInput, SavedAsset, ScriptResult } from '../types';
 import { executeScriptAgent } from '../services/llmClient';
+import { copyTextSafe, downloadMarkdownFile } from '../utils/exportHelpers';
 
 interface ScriptAgentProps {
   product: ProductInput;
@@ -83,22 +84,18 @@ export const ScriptAgent: React.FC<ScriptAgentProps> = ({
       `- 下单引导：${res.livePitchCard.closingUrgency}`,
     ].join('\n');
 
-  const handleCopyAll = () => {
+  const handleCopyAll = async () => {
     if (!result) return;
-    navigator.clipboard.writeText(buildMarkdown(result));
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    const ok = await copyTextSafe(buildMarkdown(result));
+    if (ok) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }
   };
 
   const handleDownloadMd = () => {
     if (!result) return;
-    const blob = new Blob([buildMarkdown(result)], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${product.name.split('（')[0]}-拍摄分镜脚本.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadMarkdownFile(`${product.name.split('（')[0]}-拍摄分镜脚本.md`, buildMarkdown(result));
   };
 
   const handleSave = () => {

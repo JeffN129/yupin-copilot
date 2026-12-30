@@ -1,7 +1,23 @@
 import React, { useEffect, useState } from 'react';
-import { ApiConfig, DiagnosisResult, NavPage, ProductInput, RagDiagnoseResponse, SavedAsset } from '../types';
+import {
+  ApiConfig,
+  CatalogSku,
+  DiagnosisResult,
+  NavPage,
+  ProductInput,
+  RagDiagnoseResponse,
+  SavedAsset,
+} from '../types';
 import { executeDiagnosisAgent } from '../services/llmClient';
-import { requestRagDiagnose } from '../services/backendClient';
+import { fetchAllSkus, requestRagDiagnose } from '../services/backendClient';
+import { copyTextSafe, downloadMarkdownFile } from '../utils/exportHelpers';
+import {
+  calcNetMarginPct,
+  DEFAULT_GIFT_PKG_COST,
+  getPlatformFeeRate,
+  getSpoilageRate,
+  JD_FEE_PRESETS,
+} from '../utils/pricing';
 
 interface ProductDiagnosisAgentProps {
   product: ProductInput;
@@ -25,10 +41,26 @@ export const ProductDiagnosisAgent: React.FC<ProductDiagnosisAgentProps> = ({
   const [, setStepIdx] = useState<number>(-1);
   const [result, setResult] = useState<DiagnosisResult | null>(null);
   const [ragData, setRagData] = useState<RagDiagnoseResponse | null>(null);
+  const [showAllSkus, setShowAllSkus] = useState(false);
+  const [allSkus, setAllSkus] = useState<CatalogSku[]>([]);
+  const [loadingAllSkus, setLoadingAllSkus] = useState(false);
   const [savedTip, setSavedTip] = useState(false);
   const [copiedMd, setCopiedMd] = useState(false);
 
   const hardCost = product.unitCost + product.shippingCost;
+  const platformFeeRate = getPlatformFeeRate(product);
+  const spoilageRate = getSpoilageRate(product);
+
+  const handleToggleAllSkus = async () => {
+    const next = !showAllSkus;
+    setShowAllSkus(next);
+    if (next && allSkus.length === 0) {
+      setLoadingAllSkus(true);
+      const rows = await fetchAllSkus();
+      setAllSkus(rows);
+      setLoadingAllSkus(false);
+    }
+  };
 
   const runPricing = async (cancelledRef?: { cancelled: boolean }) => {
     setLoading(true);
@@ -44,6 +76,10 @@ export const ProductDiagnosisAgent: React.FC<ProductDiagnosisAgentProps> = ({
         : res.data;
     setResult(finalResult);
     setRagData(rag);
+    const nextMainPrice = finalResult.pricingTiers[1]?.price ?? finalResult.pricingTiers[0]?.price;
+    if (nextMainPrice && nextMainPrice !== product.recommendedPrice) {
+      onUpdateProduct({ ...product, recommendedPrice: nextMainPrice });
+    }
     setLoading(false);
     onRunCompleted();
   };
@@ -56,11 +92,10 @@ export const ProductDiagnosisAgent: React.FC<ProductDiagnosisAgentProps> = ({
     };
   }, [product.id]);
 
-  const recalcMargin = (price: number) => {
-    if (price <= 0) return 0;
-    const fee = price * 0.08;
-    const loss = price * 0.03;
-    return Math.round(((price - hardCost - fee - loss) / price) * 100);
+  const recalcMargin = (price: number, tierIdx: number) => {
+    const tier = result?.pricingTiers[tierIdx];
+    const extraPkg = tier?.extraPkgCost ?? (tierIdx === 2 ? DEFAULT_GIFT_PKG_COST : 0);
+    return calcNetMarginPct(price, hardCost, platformFeeRate, spoilageRate, extraPkg);
   };
 
   const handleTierEdit = (
@@ -73,11 +108,15 @@ export const ProductDiagnosisAgent: React.FC<ProductDiagnosisAgentProps> = ({
       if (i !== idx) return t;
       if (field === 'price') {
         const nextPrice = Math.max(1, Number(val) || 0);
-        return { ...t, price: nextPrice, estimatedMarginPct: recalcMargin(nextPrice) };
+        return { ...t, price: nextPrice, estimatedMarginPct: recalcMargin(nextPrice, i) };
       }
       return { ...t, [field]: val };
     });
     setResult({ ...result, pricingTiers: nextTiers });
+    if (field === 'price' && idx === 1) {
+      const nextMain = Math.max(1, Number(val) || 0);
+      onUpdateProduct({ ...product, recommendedPrice: nextMain });
+    }
   };
 
   const buildMarkdown = () => {
@@ -86,14 +125,15 @@ export const ProductDiagnosisAgent: React.FC<ProductDiagnosisAgentProps> = ({
       `# 核价票据：${product.name}`,
       `- 产地：${product.origin} | 规格：${product.spec}`,
       `- 硬成本：采购 ¥${product.unitCost.toFixed(1)} + 物流 ¥${product.shippingCost.toFixed(1)} = ¥${hardCost.toFixed(1)}`,
+      `- 扣点与损耗：平台费率 ${(platformFeeRate * 100).toFixed(1)}% + 损耗预留 ${(spoilageRate * 100).toFixed(1)}%（礼盒档另加包材 ¥${DEFAULT_GIFT_PKG_COST.toFixed(1)}）`,
       ragData
         ? `- 可比参考价带：¥${ragData.price_band.min_price}–¥${ragData.price_band.max_price}（中位 ¥${ragData.price_band.median_price.toFixed(1)}）`
         : '',
-      `\n## 三档零售价（含 8% 扣点与 3% 损耗核算）`,
+      `\n## 三档零售价（含 ${(platformFeeRate * 100).toFixed(1)}% 平台费率、${(spoilageRate * 100).toFixed(1)}% 损耗与礼盒包材核算）`,
       '| 档位 | 建议售价 | 预估毛利 | 定位与建议 |',
       '| :--- | :--- | :--- | :--- |',
       ...result.pricingTiers.map(
-        (t) => `| ${t.tierName} | ¥${t.price.toFixed(1)} | ${t.estimatedMarginPct}% | ${t.positioning}（${t.conversionTip}）|`
+        (t) => `| ${t.tierName} | ¥${t.price.toFixed(1)} | ${t.estimatedMarginPct.toFixed(1)}% | ${t.positioning}（${t.conversionTip}）|`
       ),
       `\n## 春晓上架备忘`,
       ...result.chunxiaoTips.map((tip, i) => `${i + 1}. ${tip}`),
@@ -102,24 +142,20 @@ export const ProductDiagnosisAgent: React.FC<ProductDiagnosisAgentProps> = ({
       .join('\n');
   };
 
-  const handleCopyMd = () => {
+  const handleCopyMd = async () => {
     const md = buildMarkdown();
     if (!md) return;
-    navigator.clipboard.writeText(md);
-    setCopiedMd(true);
-    setTimeout(() => setCopiedMd(false), 1500);
+    const ok = await copyTextSafe(md);
+    if (ok) {
+      setCopiedMd(true);
+      setTimeout(() => setCopiedMd(false), 1500);
+    }
   };
 
   const handleDownloadMd = () => {
     const md = buildMarkdown();
     if (!md) return;
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${product.name.split('（')[0]}-核价票据.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadMarkdownFile(`${product.name.split('（')[0]}-核价票据.md`, md);
   };
 
   const handleSave = () => {
@@ -235,6 +271,62 @@ export const ProductDiagnosisAgent: React.FC<ProductDiagnosisAgentProps> = ({
               />
             </div>
             <div className="form-group param-span-full">
+              <div className="form-row-2">
+                <div>
+                  <label className="form-label">平台综合费率（%）</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    max="30"
+                    className="input mono"
+                    value={Number((platformFeeRate * 100).toFixed(1))}
+                    onChange={(e) =>
+                      onUpdateProduct({
+                        ...product,
+                        platformFeeRate: Math.max(0, Math.min(0.3, (Number(e.target.value) || 0) / 100)),
+                      })
+                    }
+                  />
+                </div>
+                <div>
+                  <label className="form-label">生鲜/履约损耗率（%）</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    max="30"
+                    className="input mono"
+                    value={Number((spoilageRate * 100).toFixed(1))}
+                    onChange={(e) =>
+                      onUpdateProduct({
+                        ...product,
+                        spoilageRate: Math.max(0, Math.min(0.3, (Number(e.target.value) || 0) / 100)),
+                      })
+                    }
+                  />
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 }}>
+                {JD_FEE_PRESETS.map((preset) => (
+                  <button
+                    key={preset.label}
+                    type="button"
+                    title={preset.hint}
+                    className={`btn btn-sm ${
+                      Math.abs(platformFeeRate - preset.rate) < 0.0005 ? 'btn-accent' : 'btn-secondary'
+                    }`}
+                    onClick={() => onUpdateProduct({ ...product, platformFeeRate: preset.rate })}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+              <div className="form-hint">
+                说明：京东 POP 生鲜/食品常规为 2%–5% 运营支持服务费 + 0.6% 交易服务费；2026 春晓达标新商最高享 100% 佣金返还。默认 8.0% 为含促销折让的保守预留上限。
+              </div>
+            </div>
+            <div className="form-group param-span-full">
               <label className="form-label">产品卖点</label>
               <textarea
                 className="textarea"
@@ -285,7 +377,9 @@ export const ProductDiagnosisAgent: React.FC<ProductDiagnosisAgentProps> = ({
               <div className="metric-val metric-val-green">
                 {mainTier?.estimatedMarginPct ?? '-'}%
               </div>
-              <div className="metric-note">已扣 8% 平台扣点与常规损耗</div>
+              <div className="metric-note">
+                已扣 {(platformFeeRate * 100).toFixed(1)}% 平台费率 + {(spoilageRate * 100).toFixed(1)}% 损耗
+              </div>
             </div>
           </section>
 
@@ -375,21 +469,30 @@ export const ProductDiagnosisAgent: React.FC<ProductDiagnosisAgentProps> = ({
             </div>
           </div>
 
-          {/* 同类公开可比品纯表格 */}
+          {/* 同类公开可比品纯表格 + 数据来源标注 */}
           {ragData && ragData.comparable_skus.length > 0 && (
             <div style={{ marginTop: 22 }}>
               <div className="section-bar">
                 <div className="section-title">重庆同类地标 SKU 公开参考价对照</div>
-                <span className="section-sub">BM25 实召回 Top-{ragData.comparable_skus.length}</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <span className="section-sub">BM25 实召回 Top-{ragData.comparable_skus.length}</span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={handleToggleAllSkus}
+                  >
+                    {showAllSkus ? '收起全部 20 款' : '查看全部 20 款地标库与来源'}
+                  </button>
+                </div>
               </div>
               <table className="data-table">
                 <thead>
                   <tr>
                     <th>参考商品名称</th>
                     <th>产区与规格</th>
-                    <th style={{ width: 170 }}>公开售价 / 单斤</th>
-                    <th>高频差评风险</th>
-                    <th style={{ width: 84, textAlign: 'right' }}>相似度</th>
+                    <th style={{ width: 155 }}>公开售价 / 单斤</th>
+                    <th>数据与标准来源 / 高频风险</th>
+                    <th style={{ width: 76, textAlign: 'right' }}>相似度</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -402,8 +505,11 @@ export const ProductDiagnosisAgent: React.FC<ProductDiagnosisAgentProps> = ({
                       <td className="mono" style={{ fontWeight: 600 }}>
                         ¥{sku.retail_price.toFixed(1)} (¥{sku.price_per_jin.toFixed(1)}/斤)
                       </td>
-                      <td style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                        {sku.top_negative_issue}
+                      <td style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                        <div>风险：{sku.top_negative_issue}</div>
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--green)', marginTop: 2 }}>
+                          来源：{sku.data_source}
+                        </div>
                       </td>
                       <td className="mono" style={{ textAlign: 'right' }}>
                         {sku.similarity_score}%
@@ -412,6 +518,52 @@ export const ProductDiagnosisAgent: React.FC<ProductDiagnosisAgentProps> = ({
                   ))}
                 </tbody>
               </table>
+            </div>
+          )}
+
+          {showAllSkus && (
+            <div style={{ marginTop: 18 }}>
+              <div className="section-bar">
+                <div className="section-title">全库地标参考 SKU 与数据来源明细（GET /api/skus）</div>
+                <span className="section-sub">共 {allSkus.length} 条</span>
+              </div>
+              {loadingAllSkus ? (
+                <div className="empty-state">正在读取 SQLite 地标库…</div>
+              ) : (
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: 82 }}>编号</th>
+                      <th>商品与规格</th>
+                      <th style={{ width: 145 }}>参考价 / 单斤</th>
+                      <th>标准/地标与来源说明</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {allSkus.map((sku) => (
+                      <tr key={sku.sku_id}>
+                        <td className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                          {sku.sku_id}
+                        </td>
+                        <td>
+                          <div className="serif" style={{ fontWeight: 700, fontSize: 13 }}>
+                            {sku.product_name}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                            {sku.category} · {sku.spec}
+                          </div>
+                        </td>
+                        <td className="mono" style={{ fontSize: 12 }}>
+                          ¥{sku.retail_price.toFixed(1)} (¥{sku.price_per_jin.toFixed(1)}/斤)
+                        </td>
+                        <td className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                          {sku.data_source}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
             </div>
           )}
 

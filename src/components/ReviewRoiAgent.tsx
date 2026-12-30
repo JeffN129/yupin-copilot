@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ApiConfig, NavPage, ProductInput, ReviewAnalysisResult, SavedAsset } from '../types';
 import { executeReviewAgent } from '../services/llmClient';
+import { copyTextSafe, downloadMarkdownFile } from '../utils/exportHelpers';
 
 interface ReviewRoiAgentProps {
   product: ProductInput;
@@ -93,27 +94,25 @@ export const ReviewRoiAgent: React.FC<ReviewRoiAgentProps> = ({
     ].join('\n');
   };
 
-  const handleCopyMd = () => {
+  const handleCopyMd = async () => {
     const md = buildMarkdown();
     if (!md) return;
-    navigator.clipboard.writeText(md);
-    setCopiedMd(true);
-    setTimeout(() => setCopiedMd(false), 1500);
+    const ok = await copyTextSafe(md);
+    if (ok) {
+      setCopiedMd(true);
+      setTimeout(() => setCopiedMd(false), 1500);
+    }
   };
 
   const handleDownloadMd = () => {
     const md = buildMarkdown();
     if (!md) return;
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download =
+    downloadMarkdownFile(
       activeTab === 'roi'
         ? '渝品智卖-单位经济账单.md'
-        : `${product.name.split('（')[0]}-差评改进SOP.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+        : `${product.name.split('（')[0]}-差评改进SOP.md`,
+      md
+    );
   };
 
   const handleSave = () => {
@@ -322,10 +321,12 @@ export const ReviewRoiAgent: React.FC<ReviewRoiAgentProps> = ({
                             <button
                               type="button"
                               className="btn btn-secondary btn-sm"
-                              onClick={() => {
-                                navigator.clipboard.writeText(tpl.replyText);
-                                setCopiedIdx(idx);
-                                setTimeout(() => setCopiedIdx(null), 1500);
+                              onClick={async () => {
+                                const ok = await copyTextSafe(tpl.replyText);
+                                if (ok) {
+                                  setCopiedIdx(idx);
+                                  setTimeout(() => setCopiedIdx(null), 1500);
+                                }
                               }}
                             >
                               {copiedIdx === idx ? '已复制' : '复制'}

@@ -36,7 +36,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   completedPages,
   onOpenSettings,
 }) => {
-  const isLive = apiConfig.mode === 'live' && Boolean(apiConfig.apiKey.trim());
+  const isLive =
+    apiConfig.mode === 'live' &&
+    (Boolean(apiConfig.apiKey.trim()) || Boolean(backendHealth.has_server_key));
   const currentPreset = presets.find((p) => p.id === selectedPresetId) || presets[0];
 
   return (

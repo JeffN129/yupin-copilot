@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import { SavedAsset } from '../types';
+import { copyTextSafe, downloadMarkdownFile } from '../utils/exportHelpers';
 
 interface AssetsLibraryViewProps {
   assets: SavedAsset[];
   onDeleteAsset: (id: string) => void;
+  onClearAll: () => void;
 }
 
 const TYPE_LABELS: Record<SavedAsset['type'], string> = {
@@ -17,6 +19,7 @@ const TYPE_LABELS: Record<SavedAsset['type'], string> = {
 export const AssetsLibraryView: React.FC<AssetsLibraryViewProps> = ({
   assets,
   onDeleteAsset,
+  onClearAll,
 }) => {
   const [filter, setFilter] = useState<'all' | SavedAsset['type']>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -26,13 +29,40 @@ export const AssetsLibraryView: React.FC<AssetsLibraryViewProps> = ({
     filter === 'all' ? assets : assets.filter((a) => a.type === filter);
 
   const handleDownload = (asset: SavedAsset) => {
-    const blob = new Blob([asset.markdownContent], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${asset.productName.split('（')[0]}-${TYPE_LABELS[asset.type]}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadMarkdownFile(
+      `${asset.productName.split('（')[0]}-${TYPE_LABELS[asset.type]}.md`,
+      asset.markdownContent
+    );
+  };
+
+  const handleExportBundle = () => {
+    if (visibleAssets.length === 0) return;
+    const now = new Date().toLocaleString('zh-CN', { hour12: false });
+    const toc = visibleAssets.map(
+      (a, i) => `${i + 1}. [${TYPE_LABELS[a.type]}] ${a.productName.split('（')[0]} — ${a.title}`
+    );
+    const sections = visibleAssets.map(
+      (a, i) =>
+        `---\n\n<!-- 交付项 ${i + 1}：${TYPE_LABELS[a.type]} | ${a.createdAt} -->\n\n${a.markdownContent}`
+    );
+    const bundle = [
+      `# 渝品智卖（YuPin Copilot）全套商家交付档案包`,
+      ``,
+      `- 导出时间：${now}`,
+      `- 包含条目：${visibleAssets.length} 份（筛选范围：${filter === 'all' ? '全部档案' : TYPE_LABELS[filter]}）`,
+      `- 数据口径说明：沙盒转化率为虚拟消费群体模拟意愿分（非真实成交）；核价模型默认费率与损耗率均支持按实际类目与春晓返佣期调整；差评分类基于 \`backend/app/review_engine.py\` 同源加权领域规则。`,
+      ``,
+      `## 目录`,
+      ...toc,
+      ``,
+      ...sections,
+      ``,
+    ].join('\n');
+
+    downloadMarkdownFile(
+      `渝品智卖-全套交付包-${visibleAssets.length}份.md`,
+      bundle
+    );
   };
 
   return (
@@ -42,8 +72,32 @@ export const AssetsLibraryView: React.FC<AssetsLibraryViewProps> = ({
           <h1 className="ops-title">已存商品交付档案库</h1>
           <span className="seal-tag seal-tag-dark">{assets.length} 份档案</span>
           <span className="ops-meta">
-            各环节点击「存入档案」的核价票据、文案表、分镜表与差评 SOP 均支持一键导出 Markdown
+            支持单份预览导出或一键合并打包为全套商家交付文档 (.md)
           </span>
+        </div>
+
+        <div className="ops-actions">
+          <button
+            type="button"
+            className="btn btn-accent btn-sm"
+            disabled={visibleAssets.length === 0}
+            onClick={handleExportBundle}
+          >
+            合并导出全套交付包 (.md)
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={assets.length === 0}
+            onClick={() => {
+              if (window.confirm(`确定清空全部 ${assets.length} 份已存档案吗？此操作不可恢复。`)) {
+                onClearAll();
+                setExpandedId(null);
+              }
+            }}
+          >
+            清空档案
+          </button>
         </div>
       </section>
 
@@ -110,10 +164,12 @@ export const AssetsLibraryView: React.FC<AssetsLibraryViewProps> = ({
                         <button
                           type="button"
                           className="btn btn-secondary btn-sm"
-                          onClick={() => {
-                            navigator.clipboard.writeText(asset.markdownContent);
-                            setCopiedId(asset.id);
-                            setTimeout(() => setCopiedId(null), 1500);
+                          onClick={async () => {
+                            const ok = await copyTextSafe(asset.markdownContent);
+                            if (ok) {
+                              setCopiedId(asset.id);
+                              setTimeout(() => setCopiedId(null), 1500);
+                            }
                           }}
                         >
                           {copiedId === asset.id ? '已复制' : '复制'}

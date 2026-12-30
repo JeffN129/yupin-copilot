@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ApiConfig, ListingResult, NavPage, ProductInput, SavedAsset } from '../types';
 import { executeListingAgent } from '../services/llmClient';
+import { copyTextSafe, downloadMarkdownFile } from '../utils/exportHelpers';
+import { getEffectiveRetailPrice } from '../utils/pricing';
 
 interface ListingCopyAgentProps {
   product: ProductInput;
@@ -34,6 +36,7 @@ export const ListingCopyAgent: React.FC<ListingCopyAgentProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedAll, setCopiedAll] = useState(false);
   const [savedTip, setSavedTip] = useState(false);
+  const [uploadError, setUploadError] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const runListing = async (
@@ -59,10 +62,12 @@ export const ListingCopyAgent: React.FC<ListingCopyAgentProps> = ({
     };
   }, [product.id, scene, audience]);
 
-  const copyText = (id: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 1500);
+  const copyText = async (id: string, text: string) => {
+    const ok = await copyTextSafe(text);
+    if (ok) {
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 1500);
+    }
   };
 
   const buildMarkdown = () => {
@@ -82,24 +87,20 @@ export const ListingCopyAgent: React.FC<ListingCopyAgentProps> = ({
     ].join('\n');
   };
 
-  const handleCopyAll = () => {
+  const handleCopyAll = async () => {
     const md = buildMarkdown();
     if (!md) return;
-    navigator.clipboard.writeText(md);
-    setCopiedAll(true);
-    setTimeout(() => setCopiedAll(false), 1500);
+    const ok = await copyTextSafe(md);
+    if (ok) {
+      setCopiedAll(true);
+      setTimeout(() => setCopiedAll(false), 1500);
+    }
   };
 
   const handleDownloadMd = () => {
     const md = buildMarkdown();
     if (!md) return;
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${product.name.split('（')[0]}-主图与详情方案.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadMarkdownFile(`${product.name.split('（')[0]}-主图与详情方案.md`, md);
   };
 
   const handleSave = () => {
@@ -132,7 +133,17 @@ export const ListingCopyAgent: React.FC<ListingCopyAgentProps> = ({
 
   const handleUploadChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setUploadError('仅支持上传图片格式文件（JPG / PNG / WebP 等）。');
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      setUploadError('图片大小不能超过 8 MB，请压缩后重试。');
+      return;
+    }
+    setUploadError('');
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
@@ -143,7 +154,7 @@ export const ListingCopyAgent: React.FC<ListingCopyAgentProps> = ({
     reader.readAsDataURL(file);
   };
 
-  const previewPrice = Math.max(19.9, Math.round((product.unitCost + product.shippingCost) * 1.65) + 0.9);
+  const previewPrice = getEffectiveRetailPrice(product);
   const shortName = product.name.split('（')[0];
   const shortOrigin = product.origin.split('·')[0];
   const shortSpec = product.spec.split('（')[0];
@@ -153,7 +164,9 @@ export const ListingCopyAgent: React.FC<ListingCopyAgentProps> = ({
       <section className="ops-header-strip">
         <div className="ops-title-block">
           <h1 className="ops-title">主图与详情 · {shortName}</h1>
-          <span className="seal-tag">待上架排版</span>
+          <span className="seal-tag">
+            {product.adoptedTitle ? '已采纳沙盒修订标题' : '待上架排版'}
+          </span>
           <span className="ops-meta">
             {scene} · {audience}
           </span>
@@ -250,9 +263,11 @@ export const ListingCopyAgent: React.FC<ListingCopyAgentProps> = ({
                 <button
                   type="button"
                   className={`btn btn-sm ${imageMode === 'raw' ? 'btn-primary' : 'btn-secondary'}`}
+                  disabled={!product.rawImage}
+                  title={product.rawImage ? '使用公开 CC 实拍示例照片预览' : '自建商品暂无示例图，请点击右侧上传本地实拍真图'}
                   onClick={() => setImageMode('raw')}
                 >
-                  商家参考原图
+                  公开实拍示例图
                 </button>
                 <button
                   type="button"
@@ -270,6 +285,12 @@ export const ListingCopyAgent: React.FC<ListingCopyAgentProps> = ({
                 />
               </div>
             </div>
+
+            {uploadError && (
+              <div style={{ fontSize: 12, color: 'var(--brand-red)', marginBottom: 8 }}>
+                {uploadError}
+              </div>
+            )}
 
             <div className="jd-preview-card">
               <div>
